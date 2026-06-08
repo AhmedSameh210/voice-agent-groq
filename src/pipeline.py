@@ -431,7 +431,14 @@ class Pipeline:
                 if not first_sent:
                     buffer += token
                     if len(buffer.strip()) >= 25 and _SENT_END.search(buffer):
-                        first_sentence = strip_non_arabic(buffer)
+                        # Split at the LAST punctuation — prevents mid-word cuts
+                        # when the LLM emits a token that straddles a boundary.
+                        last_punct = max(
+                            (buffer.rfind(ch) for ch in ".؟!،\n" if ch in buffer),
+                            default=-1,
+                        )
+                        split_at = last_punct + 1 if last_punct >= 0 else len(buffer)
+                        first_sentence = strip_non_arabic(buffer[:split_at])
                         first_sent = True
 
             llm_result = await llm_task
@@ -453,7 +460,26 @@ class Pipeline:
             timers.mark_tts_start()
 
             if full_text and not self._barge_in_event.is_set():
-                await self._stream_tts_sentence(full_text, timers)
+                if first_sent and first_sentence and first_sentence != full_text:
+                    remainder = full_text[len(first_sentence):].strip()
+                    # Prefetch sentence 2 concurrently while sentence 1 streams —
+                    # eliminates the silence gap between the two TTS calls.
+                    prefetch: asyncio.Task | None = None
+                    if remainder:
+                        prefetch = asyncio.create_task(
+                            self._fetch_tts_pcm(_sanitize_for_tts(remainder))
+                        )
+                    await self._stream_tts_sentence(first_sentence, timers)
+                    if remainder and not self._barge_in_event.is_set():
+                        pcm2 = await prefetch if prefetch else None
+                        if pcm2:
+                            await self._stream_pcm(pcm2, timers)
+                        else:
+                            await self._stream_tts_sentence(remainder, timers)
+                    elif prefetch:
+                        prefetch.cancel()
+                else:
+                    await self._stream_tts_sentence(full_text, timers)
 
             tts_task = None
             self._tts_playing = False
@@ -498,40 +524,36 @@ class Pipeline:
                 # One bad sentence shouldn't kill the rest of the turn
                 logger.warning("TTS sentence failed (%r): %s", sentence[:40], exc)
 
-    async def _stream_tts_sentence(self, text: str, timers: TurnTimers) -> None:
-        """Call Groq TTS directly (no tts_server hop), strip WAV header, stream PCM."""
-        if self._barge_in_event.is_set():
-            return
-
-        payload = {
-            "model": GROQ_TTS_MODEL,
-            "voice": self._tts_voice,
-            "input": text,
-            "response_format": "wav",
-        }
-
-        resp = await self._groq_tts_client.post(GROQ_TTS_ENDPOINT, json=payload)
-        resp.raise_for_status()
-
-        if self._barge_in_event.is_set():
-            return
-
-        # Strip WAV header → raw 16-bit PCM
-        wav_bytes = resp.content
+    async def _fetch_tts_pcm(self, text: str) -> Optional[bytes]:
+        """Fetch TTS from Groq and return raw PCM bytes. Returns None on error."""
+        if not text or self._barge_in_event.is_set():
+            return None
         try:
-            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                pcm = wf.readframes(wf.getnframes())
-        except Exception:
-            pcm = wav_bytes  # fallback: send as-is
+            resp = await self._groq_tts_client.post(GROQ_TTS_ENDPOINT, json={
+                "model": GROQ_TTS_MODEL,
+                "voice": self._tts_voice,
+                "input": text,
+                "response_format": "wav",
+            })
+            resp.raise_for_status()
+            wav_bytes = resp.content
+            try:
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    return wf.readframes(wf.getnframes())
+            except Exception:
+                return wav_bytes
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("TTS prefetch failed: %s", exc)
+            return None
 
-        if not pcm:
+    async def _stream_pcm(self, pcm: bytes, timers: TurnTimers) -> None:
+        """Stream raw PCM bytes to the browser in chunks."""
+        if not pcm or self._barge_in_event.is_set():
             return
-
-        # Mark first chunk timing
         if timers.tts_first_chunk_ts is None:
             timers.mark_tts_first_chunk()
-
-        # Stream PCM in chunks to the browser
         for i in range(0, len(pcm), TTS_CHUNK_SIZE):
             if self._barge_in_event.is_set():
                 logger.info("TTS stream cancelled mid-sentence due to barge-in")
@@ -542,6 +564,15 @@ class Pipeline:
                 data=base64.b64encode(chunk).decode(),
                 first_chunk_ms=first_chunk_ms,
             )))
+
+    async def _stream_tts_sentence(self, text: str, timers: TurnTimers) -> None:
+        """Fetch and stream a single TTS sentence."""
+        if self._barge_in_event.is_set():
+            return
+        pcm = await self._fetch_tts_pcm(_sanitize_for_tts(text))
+        if pcm:
+            await self._stream_pcm(pcm, timers)
+
 
 
 # ── Phrase / sentence splitting helpers ──────────────────────────────────────

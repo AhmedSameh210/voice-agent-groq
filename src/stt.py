@@ -53,6 +53,23 @@ GROQ_STT_PROMPT = os.getenv(
     "رقم الهوية الوطنية، الاسم الكامل، تاريخ الميلاد، رقم الجوال.",
 )
 
+# Domain-specific STT corrections — Whisper confuses acoustically similar Arabic
+# words (e.g. ص vs س). Applied after every transcription, zero latency cost.
+_STT_CORRECTIONS: list[tuple[str, str]] = [
+    ("جواز صفر", "جواز سفر"),
+    ("جواس صفر", "جواز سفر"),
+    ("جواز سفار", "جواز سفر"),
+    ("جوازات صفر", "جوازات سفر"),
+    ("الجواز صفر", "جواز سفر"),
+    ("الجواز الصفر", "جواز السفر"),
+]
+
+
+def _apply_stt_corrections(text: str) -> str:
+    for wrong, correct in _STT_CORRECTIONS:
+        text = text.replace(wrong, correct)
+    return text
+
 # Map config names → internal identifiers
 _WHISPER_IDS = {"whisper-large-v3-turbo", "whisper"}
 _GROQ_WHISPER_IDS = {"groq-whisper", "groq-whisper-large-v3-turbo"}
@@ -240,7 +257,7 @@ class GroqWhisperBackend:
             },
         )
         response.raise_for_status()
-        text = response.json().get("text", "").strip()
+        text = _apply_stt_corrections(response.json().get("text", "").strip())
         duration_ms = int((time.perf_counter() - t0) * 1000)
 
         logger.info("Groq STT done: amp=%.4f dur=%dms text=%r", amplitude, duration_ms, text[:80])
